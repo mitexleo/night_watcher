@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -19,7 +20,12 @@ from ..models import (
 )
 from ..session import SessionState, SessionStore, canonical_hash
 
+logger = logging.getLogger(__name__)
+
 router = APIRouter()
+
+# A valid night event is a few KB. This bounds memory before JSON parsing.
+MAX_BODY_BYTES = 1_000_000
 
 
 def get_store(request: Request) -> SessionStore:
@@ -68,7 +74,8 @@ async def _dispatch(state: SessionState, event: dict, ts, seq: int):
         raw_rules = event["rules"]
         try:
             compiled = await compiler.compile_ruleset(raw_rules)
-        except compiler.CompilationError:
+        except compiler.CompilationError as exc:
+            logger.warning("ruleset %s failed: %s", raw_rules.get("version"), exc)
             return 422, {"error": "COMPILATION_FAILED"}
         state.rules = compiled
         state.default = {
@@ -103,9 +110,13 @@ async def decide(
     request: Request,
     store: Annotated[SessionStore, Depends(get_store)],
 ) -> JSONResponse:
-    raw_body = await request.body()
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_BODY_BYTES:
+            return JSONResponse({"error": "PAYLOAD_TOO_LARGE"}, status_code=413)
     try:
-        event = json.loads(raw_body)
+        event = json.loads(bytes(body))
     except Exception:  # noqa: BLE001 - any parse failure is MALFORMED_JSON
         return JSONResponse({"error": "MALFORMED_JSON"}, status_code=400)
     if not isinstance(event, dict):
@@ -125,7 +136,8 @@ async def decide(
         state = store.get(event["session_id"])
         if state is None:
             state = _new_session(event)
-            store.add(state)
+            if not store.add(state):
+                return JSONResponse({"error": "SERVICE_BUSY"}, status_code=503)
         start_config = event["config"]
 
         async def start_handler():
@@ -134,7 +146,8 @@ async def decide(
             state.default = {"decision": default["decision"], "reason": default["reason"]}
             try:
                 compiled = await compiler.compile_ruleset(raw_rules)
-            except compiler.CompilationError:
+            except compiler.CompilationError as exc:
+                logger.warning("ruleset %s failed: %s", raw_rules.get("version"), exc)
                 state.rules = []
                 body = {"error": "COMPILATION_FAILED"}
                 state.record(seq, event, ts, body)

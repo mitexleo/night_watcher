@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+
+logger = logging.getLogger(__name__)
 
 
 class ApiError(Exception):
@@ -21,5 +25,6 @@ def register_exception_handlers(app: FastAPI) -> None:
         return JSONResponse({"error": exc.code}, status_code=exc.status_code)
 
     @app.exception_handler(Exception)
-    async def handle_unexpected(_: Request, __: Exception) -> JSONResponse:
+    async def handle_unexpected(_: Request, exc: Exception) -> JSONResponse:
+        logger.error("unhandled error", exc_info=exc)
         return JSONResponse({"error": "INTERNAL_ERROR"}, status_code=500)

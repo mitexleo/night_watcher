@@ -6,6 +6,9 @@ import asyncio
 import hashlib
 import json
 
+MAX_SESSIONS = 10_000
+MAX_EVENTS_PER_SESSION = 10_000
+
 
 def canonical_hash(obj) -> str:
     """Stable hash of a JSON payload, independent of key order/whitespace."""
@@ -22,8 +25,11 @@ class SessionStore:
     def get(self, session_id: str) -> SessionState | None:
         return self._sessions.get(session_id)
 
-    def add(self, state: SessionState) -> None:
+    def add(self, state: SessionState) -> bool:
+        if state.session_id not in self._sessions and len(self._sessions) >= MAX_SESSIONS:
+            return False
         self._sessions[state.session_id] = state
+        return True
 
     def clear(self) -> None:
         self._sessions.clear()
@@ -55,6 +61,7 @@ class SessionState:
         self.cache: dict[int, tuple[str, int, dict]] = {}
         self.next_seq = 1
         self.condition = asyncio.Condition()
+        self.waiters: set[int] = set()
         self.gap_timeout_s = float(config.get("gap_timeout_ms", 1500)) / 1000.0
 
         # Live compiled ruleset
@@ -88,29 +95,60 @@ class SessionState:
             # Already processed: replay the exact prior response or reject.
             if seq in self.cache:
                 return self._replay(seq, payload_hash)
+            if seq > MAX_EVENTS_PER_SESSION:
+                return 429, {"error": "TOO_MANY_EVENTS"}
 
             if seq < self.next_seq:
                 return 409, {"error": "STALE_SEQ"}
 
             if seq > self.next_seq:
                 loop = asyncio.get_running_loop()
-                deadline = loop.time() + self.gap_timeout_s
-                while seq > self.next_seq:
-                    # Another request for this seq may have completed while we waited.
-                    if seq in self.cache:
-                        return self._replay(seq, payload_hash)
-                    if seq < self.next_seq:
-                        return 409, {"error": "STALE_SEQ"}
+                self.waiters.add(seq)
+                try:
+                    while seq > self.next_seq:
+                        if seq in self.cache:
+                            return self._replay(seq, payload_hash)
+                        if seq < self.next_seq:
+                            return 409, {"error": "STALE_SEQ"}
 
-                    remaining = deadline - loop.time()
-                    if remaining <= 0:
-                        # Give up on the missing gap and move the night forward.
-                        self.next_seq = seq
-                        break
-                    try:
-                        await asyncio.wait_for(self.condition.wait(), remaining)
-                    except TimeoutError:
-                        pass
+                        deadline = loop.time() + self.gap_timeout_s
+                        while seq > self.next_seq:
+                            if seq in self.cache:
+                                return self._replay(seq, payload_hash)
+                            if seq < self.next_seq:
+                                return 409, {"error": "STALE_SEQ"}
+                            remaining = deadline - loop.time()
+                            if remaining <= 0:
+                                break
+                            try:
+                                await asyncio.wait_for(self.condition.wait(), remaining)
+                            except TimeoutError:
+                                pass
+
+                        if seq <= self.next_seq:
+                            break
+
+                        # The event at next_seq never arrived. Skip only the
+                        # missing head and advance to the smallest buffered
+                        # seq, so a present event is never marked stale behind
+                        # a dropped one.
+                        smallest = min(
+                            (waiting for waiting in self.waiters if waiting >= self.next_seq),
+                            default=seq,
+                        )
+                        self.next_seq = smallest
+                        self.condition.notify_all()
+                        if self.next_seq < seq:
+                            # A smaller buffered event now owns the lock. Let
+                            # it process before this request re-checks.
+                            try:
+                                await asyncio.wait_for(
+                                    self.condition.wait(), self.gap_timeout_s
+                                )
+                            except TimeoutError:
+                                pass
+                finally:
+                    self.waiters.discard(seq)
 
                 if seq in self.cache:
                     return self._replay(seq, payload_hash)

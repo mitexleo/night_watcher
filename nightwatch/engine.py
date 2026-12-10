@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unicodedata
 
-from .features import BUILTIN_NAMES, FEATURE_NAMES, Ctx, fact_value, get_path
+from .features import BUILTIN_NAMES, DHAKA, FEATURE_NAMES, Ctx, fact_value, get_path
 
 
 def ack() -> dict:
@@ -163,8 +163,6 @@ def _explain(decision: str, matched: list[str], reasons: list[str], facts: dict)
 
 
 def _hour_key(ts) -> str:
-    from .features import DHAKA
-
     local = ts.astimezone(DHAKA)
     return f"{local.year:04d}-{local.month:02d}-{local.day:02d}T{local.hour:02d}"
 

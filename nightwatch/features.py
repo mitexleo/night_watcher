@@ -88,6 +88,7 @@ FEATURE_NAMES = frozenset(
         "f.senders_15m",
         "f.senders_to_cp_60m",
         "f.small_card_10m",
+        "f.tr_max_60m",
     }
 )
 
@@ -388,6 +389,9 @@ def compute_feature(name: str, ctx: Ctx):
         return None if cands is None else _max(cands)
     if name == "f.cash_max_45m":
         cands = _candidates(ctx, {"MFS_CASHOUT"}, "account_id", 45, False)
+        return None if cands is None else _max(cands)
+    if name == "f.tr_max_60m":
+        cands = _candidates(ctx, {"TRANSFER"}, "account_id", 60, False)
         return None if cands is None else _max(cands)
 
     # -- "latest value" features -----------------------------------------

@@ -203,6 +203,30 @@ The Night 0 file is loaded from `problem_set/Night_Watch_Night_0.json`
 (gitignored). Set `NIGHT0_PATH` to point elsewhere, or the replay test skips if
 the file is absent.
 
+## Docker Compose
+
+Copy `.env.example` to `.env`, add `LLM_API_KEY`, then:
+
+```bash
+docker compose up --build -d
+docker compose ps
+curl -s localhost:8000/health
+```
+
+Follow logs and stop the stack:
+
+```bash
+docker compose logs -f night-watch
+docker compose down
+```
+
+`PORT` is honored by both the published port and the container's Uvicorn
+command:
+
+```bash
+PORT=8080 docker compose up --build -d
+```
+
 ## Docker
 
 The image installs dependencies with `uv`, runs as a non-root user, exposes

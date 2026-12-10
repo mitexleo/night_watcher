@@ -54,6 +54,10 @@ REASONS = {
 }
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\+06:00$")
+
+MAX_RULES_PER_RULESET = 50
+MAX_RULE_TEXT = 4000
 
 
 # ---------------------------------------------------------------------------
@@ -67,16 +71,13 @@ def is_int(value) -> bool:
 
 
 def parse_ts(value):
-    """Parse an ISO-8601 timestamp with an explicit offset, else return None."""
-    if not isinstance(value, str):
+    """Parse the spec's exact timestamp: whole seconds, Bangladesh time."""
+    if not isinstance(value, str) or not _TS_RE.match(value):
         return None
     try:
-        dt = datetime.fromisoformat(value)
+        return datetime.fromisoformat(value)
     except ValueError:
         return None
-    if dt.tzinfo is None:
-        return None
-    return dt
 
 
 def parse_date(value):
@@ -199,13 +200,16 @@ def _ruleset(raw) -> dict:
     _enum(default, "decision", DECISIONS)
     _enum(default, "reason", REASONS)
     rules = _list(raw, "rules")
+    if len(rules) > MAX_RULES_PER_RULESET:
+        raise ApiError("INVALID_FIELD")
     for rule in rules:
         if not isinstance(rule, dict):
             raise ApiError("INVALID_FIELD")
         _str(rule, "id")
         _int(rule, "priority")
         _bool(rule, "enabled")
-        _str(rule, "text")
+        if len(_str(rule, "text")) > MAX_RULE_TEXT:
+            raise ApiError("INVALID_FIELD")
     return raw
 
 
@@ -323,9 +327,11 @@ def validate_event(obj) -> None:
         raise ApiError("INVALID_FIELD")
     if obj["type"] not in EVENT_TYPES:
         raise ApiError("UNKNOWN_TYPE")
-    if parse_ts(obj["ts"]) is None:
+    ts = parse_ts(obj["ts"])
+    received_at = parse_ts(obj["received_at"])
+    if ts is None or received_at is None:
         raise ApiError("INVALID_FIELD")
-    if parse_ts(obj["received_at"]) is None:
+    if received_at < ts:
         raise ApiError("INVALID_FIELD")
 
     _validate_by_type(obj)

@@ -565,3 +565,274 @@ def test_concurrent_burst_no_double_spend():
             assert responses[-1].json()["balance_after"] == 100
 
     asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Buffered events behind a dropped gap
+# ---------------------------------------------------------------------------
+
+
+def test_later_buffered_events_are_not_staled_by_a_dropped_gap():
+    async def run():
+        async with make_client() as client:
+            await client.post(
+                "/decide",
+                json=start_event(
+                    "MULTI",
+                    [{"account_id": "A-1", "customer_id": "C-1", "balance": 100000}],
+                    gap=250,
+                ),
+            )
+            assert (await client.post("/decide", json=login("MULTI", 2, "2026-12-10T23:00:00+06:00"))).status_code == 200
+
+            # seq 3 is dropped. seq 5 arrives first, then seq 4; seq 5 therefore
+            # hits the gap timeout first but must not skip past buffered seq 4.
+            five = asyncio.create_task(
+                client.post("/decide", json=login("MULTI", 5, "2026-12-10T23:02:00+06:00"))
+            )
+            await asyncio.sleep(0.03)
+            four = asyncio.create_task(
+                client.post("/decide", json=login("MULTI", 4, "2026-12-10T23:01:00+06:00"))
+            )
+
+            assert (await five).status_code == 200
+            assert (await four).status_code == 200
+            history = [entry["seq"] for entry in app.state.sessions.get("MULTI").history]
+            assert history == [1, 2, 4, 5]
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Compilation failure semantics
+# ---------------------------------------------------------------------------
+
+
+def _bad_rule(rule_id="R-BAD", priority=1):
+    return {"id": rule_id, "priority": priority, "enabled": True, "text": "A rule with no stub."}
+
+
+def test_failed_session_start_keeps_session_and_uses_default():
+    async def run():
+        async with make_client() as client:
+            started = await client.post(
+                "/decide",
+                json=start_event(
+                    "BADSTART",
+                    [{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}],
+                    rules=[_bad_rule()],
+                ),
+            )
+            assert started.status_code == 422
+            assert started.json() == {"error": "COMPILATION_FAILED"}
+
+            body = (await client.post("/decide", json=transfer("BADSTART", 2, "2026-12-10T23:00:00+06:00", 100))).json()
+            assert body["decision"] == "APPROVE"
+            assert body["reason_codes"] == ["NONE"]
+            assert body["matched_rules"] == []
+            assert body["facts"] == {}
+            assert body["balance_after"] == 900
+
+    asyncio.run(run())
+
+
+def test_failed_rules_update_keeps_previous_ruleset_and_replays_422():
+    async def run():
+        async with make_client() as client:
+            started = await client.post(
+                "/decide",
+                json=start_event(
+                    "BADUPDATE",
+                    [{"account_id": "A-1", "customer_id": "C-1", "balance": 100000}],
+                    rules=[hold_rule()],
+                ),
+            )
+            assert started.status_code == 200
+
+            update = rules_update(
+                "BADUPDATE", 2, "2026-12-10T22:40:00+06:00", [_bad_rule()]
+            )
+            failed = await client.post("/decide", json=update)
+            assert failed.status_code == 422
+            assert failed.json() == {"error": "COMPILATION_FAILED"}
+
+            duplicate = await client.post("/decide", json=update)
+            assert duplicate.status_code == 422
+            assert duplicate.json() == {"error": "COMPILATION_FAILED"}
+
+            body = (await client.post("/decide", json=transfer("BADUPDATE", 3, "2026-12-10T23:00:00+06:00", 100))).json()
+            assert body["decision"] == "HOLD"
+            assert body["matched_rules"] == ["R-HOLD"]
+
+    asyncio.run(run())
+
+
+def test_disabled_rules_are_skipped_completely():
+    async def run():
+        async with make_client() as client:
+            disabled = {
+                "id": "R-OFF",
+                "priority": 1,
+                "enabled": False,
+                "text": "This disabled rule has no stub and must never be compiled.",
+            }
+            started = await client.post(
+                "/decide",
+                json=start_event(
+                    "OFF",
+                    [{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}],
+                    rules=[disabled],
+                ),
+            )
+            assert started.status_code == 200
+            assert started.json()["decision"] == "ACK"
+
+            body = (await client.post("/decide", json=transfer("OFF", 2, "2026-12-10T23:00:00+06:00", 100))).json()
+            assert body["decision"] == "APPROVE"
+            assert body["matched_rules"] == []
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# f.tr_max_60m
+# ---------------------------------------------------------------------------
+
+
+def test_tr_max_60m_reads_only_earlier_transfers_of_the_account():
+    async def run():
+        async with make_client() as client:
+            text = "Hold it as card testing and keep checking the rest."
+            STUB[text] = {
+                "when": {"fact": "f.tr_max_60m", "op": "gte", "value": 5000},
+                "decision": "HOLD",
+                "reason": "CARD_TESTING",
+                "freeze": False,
+                "stop": False,
+            }
+            rule = {"id": "R-TR", "priority": 10, "enabled": True, "text": text}
+            await client.post(
+                "/decide",
+                json=start_event(
+                    "TRMAX",
+                    [{"account_id": "A-1", "customer_id": "C-1", "balance": 100000}],
+                    rules=[rule],
+                ),
+            )
+
+            first = (await client.post("/decide", json=transfer("TRMAX", 2, "2026-12-10T23:00:00+06:00", 7000))).json()
+            assert first["decision"] == "APPROVE"
+            assert first["facts"]["f.tr_max_60m"] is None
+
+            second = (await client.post("/decide", json=transfer("TRMAX", 3, "2026-12-10T23:10:00+06:00", 1000))).json()
+            assert second["decision"] == "HOLD"
+            assert second["facts"]["f.tr_max_60m"] == 7000
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Timestamp strictness and received_at ordering
+# ---------------------------------------------------------------------------
+
+
+def test_timestamp_format_and_received_at_order_are_strict():
+    async def run():
+        async with make_client() as client:
+            await client.post(
+                "/decide",
+                json=start_event("TS", [{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}]),
+            )
+            base = transfer("TS", 2, "2026-12-10T23:00:00+06:00", 10)
+
+            for bad_ts in (
+                "2026-12-10T23:00:00+05:00",
+                "2026-12-10T23:00:00",
+                "2026-12-10T23:00:00.500+06:00",
+                "2026-12-10T25:00:00+06:00",
+            ):
+                event = dict(base)
+                event["ts"] = bad_ts
+                event["received_at"] = bad_ts
+                response = await client.post("/decide", json=event)
+                assert response.status_code == 400
+                assert response.json() == {"error": "INVALID_FIELD"}
+
+            before_ts = dict(base)
+            before_ts["ts"] = "2026-12-10T23:01:00+06:00"
+            before_ts["received_at"] = "2026-12-10T23:00:59+06:00"
+            response = await client.post("/decide", json=before_ts)
+            assert response.status_code == 400
+            assert response.json() == {"error": "INVALID_FIELD"}
+
+            valid = await client.post("/decide", json=base)
+            assert valid.status_code == 200
+            assert valid.json()["balance_after"] == 990
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Resource bounds
+# ---------------------------------------------------------------------------
+
+
+def test_body_limit_rejects_oversized_payloads(monkeypatch):
+    from nightwatch.api import routes
+
+    monkeypatch.setattr(routes, "MAX_BODY_BYTES", 64)
+
+    async def run():
+        async with make_client() as client:
+            response = await client.post("/decide", content=b'{"x":"' + b"a" * 100 + b'"}')
+            assert response.status_code == 413
+            assert response.json() == {"error": "PAYLOAD_TOO_LARGE"}
+
+    asyncio.run(run())
+
+
+def test_session_store_cap(monkeypatch):
+    import nightwatch.session as session_module
+
+    monkeypatch.setattr(session_module, "MAX_SESSIONS", 1)
+
+    async def run():
+        async with make_client() as client:
+            accounts = [{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}]
+            assert (await client.post("/decide", json=start_event("S-ONE", accounts))).status_code == 200
+            second = await client.post("/decide", json=start_event("S-TWO", accounts))
+            assert second.status_code == 503
+            assert second.json() == {"error": "SERVICE_BUSY"}
+
+    asyncio.run(run())
+
+
+def test_ruleset_size_limits():
+    def rule(rule_id, prio, text="Short disabled rule."):
+        return {"id": rule_id, "priority": prio, "enabled": False, "text": text}
+
+    async def run():
+        async with make_client() as client:
+            accounts = [{"account_id": "A-1", "customer_id": "C-1", "balance": 1000}]
+
+            too_many = [rule(f"R-{i}", i) for i in range(51)]
+            response = await client.post(
+                "/decide", json=start_event("CAPR", accounts, rules=too_many)
+            )
+            assert response.status_code == 400
+            assert response.json() == {"error": "INVALID_FIELD"}
+
+            long_text = [rule("R-LONG", 1, "x" * 4001)]
+            response = await client.post(
+                "/decide", json=start_event("CAPR", accounts, rules=long_text)
+            )
+            assert response.status_code == 400
+            assert response.json() == {"error": "INVALID_FIELD"}
+
+            at_limit = [rule(f"R-{i}", i) for i in range(50)]
+            response = await client.post(
+                "/decide", json=start_event("CAPR", accounts, rules=at_limit)
+            )
+            assert response.status_code == 200
+
+    asyncio.run(run())
