@@ -1,0 +1,12 @@
+services:
+  night-watch:
+    build:
+      context: .
+    image: night-watch:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: ${PORT:-8000}
+    ports:
+      - "${PORT:-8000}:${PORT:-8000}"
