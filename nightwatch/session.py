@@ -11,7 +11,9 @@ MAX_EVENTS_PER_SESSION = 10_000
 
 
 def canonical_hash(obj) -> str:
-    """Stable hash of a JSON payload, independent of key order/whitespace."""
+    """Stable hash of a JSON payload, ignoring the unordered received_at field."""
+    if isinstance(obj, dict):
+        obj = {key: value for key, value in obj.items() if key != "received_at"}
     encoded = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
