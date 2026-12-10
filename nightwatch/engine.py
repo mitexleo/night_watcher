@@ -4,8 +4,7 @@ from __future__ import annotations
 
 import unicodedata
 
-from features import BUILTIN_NAMES, FEATURE_NAMES, Ctx, fact_value, get_path
-from models import MONEY_OUT_TYPES
+from .features import BUILTIN_NAMES, FEATURE_NAMES, Ctx, fact_value, get_path
 
 
 def ack() -> dict:
@@ -164,7 +163,7 @@ def _explain(decision: str, matched: list[str], reasons: list[str], facts: dict)
 
 
 def _hour_key(ts) -> str:
-    from features import DHAKA
+    from .features import DHAKA
 
     local = ts.astimezone(DHAKA)
     return f"{local.year:04d}-{local.month:02d}-{local.day:02d}T{local.hour:02d}"
@@ -306,9 +305,12 @@ def apply_verdict(state, event: dict, ts, seq: int) -> None:
         state.balances[hold["account_id"]] = (
             state.balances.get(hold["account_id"], 0) + hold["amount"]
         )
-    elif verdict == "LEGIT":
-        if hold.get("internal") and hold.get("receiver") is not None:
-            state.balances[hold["receiver"]] = (
-                state.balances.get(hold["receiver"], 0) + hold["amount"]
-            )
+    elif (
+        verdict == "LEGIT"
+        and hold.get("internal")
+        and hold.get("receiver") is not None
+    ):
+        state.balances[hold["receiver"]] = (
+            state.balances.get(hold["receiver"], 0) + hold["amount"]
+        )
     hold["open"] = False

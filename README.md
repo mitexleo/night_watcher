@@ -19,13 +19,17 @@ then evaluates everything **deterministically** in Python.
 
 | File | Responsibility |
 | --- | --- |
-| `main.py` | FastAPI app, `GET /health`, `POST /decide`, raw JSON parsing, dispatch |
-| `models.py` | Envelope + event-type validation, exact `400` error codes |
-| `session.py` | Per-session state, idempotency cache, `409`s, out-of-order buffer |
-| `compiler.py` | English → AST (LLM + cache + deterministic validation/outcome enforcement) |
-| `features.py` | 8 built-in facts and every `f.*` feature from the keyword table |
-| `engine.py` | AST evaluator, 7-step money pipeline, holds, freezes, analyst verdicts |
+| `main.py` | Thin ASGI entrypoint (`app`) so `uvicorn main:app` keeps working |
+| `nightwatch/main.py` | FastAPI app factory, lifespan/prewarm, router wiring |
+| `nightwatch/api/routes.py` | `GET /health`, `POST /decide`, raw JSON parsing, dispatch |
+| `nightwatch/models.py` | Envelope + event-type validation, exact `400` error codes |
+| `nightwatch/session.py` | Session store, per-session state, idempotency, `409`s, gap buffer |
+| `nightwatch/compiler.py` | English → AST (LLM + cache + deterministic validation/outcome enforcement) |
+| `nightwatch/features.py` | 8 built-in facts and every `f.*` feature from the keyword table |
+| `nightwatch/engine.py` | AST evaluator, 7-step money pipeline, holds, freezes, analyst verdicts |
+| `nightwatch/settings.py` | `pydantic-settings` configuration from environment / `.env` |
 | `tests/test_night0.py` | Night 0 replay plus edge-case tests |
+| `scripts/e2e_night0.py` | Live HTTP replay against a running service (real LLM) |
 
 ## Setup
 
@@ -45,7 +49,21 @@ your key in `.env`:
 LLM_API_KEY=sk-or-...
 LLM_MODEL=meta/muse-ember-1.1:free
 LLM_BASE_URL=https://openrouter.ai/api/v1
+
+LLM_TIMEOUT_S=6.5
+LLM_REASONING_EFFORT=minimal
+LLM_MAX_TOKENS=1024
+LLM_PREWARM=true
 ```
+
+Muse Ember is a reasoning-first model and its free OpenRouter endpoint **requires**
+reasoning. `LLM_REASONING_EFFORT=minimal` keeps a compile around 2–4s while still
+producing a correct AST; higher efforts push `SESSION_START` past the 8s budget.
+Set the value to empty to omit the parameter when using a non-reasoning model.
+
+`LLM_PREWARM=true` sends one tiny background request at startup, so the first
+night does not pay the provider's cold-start penalty. `LLM_TIMEOUT_S` is a hard
+wall-clock cap on a single rule compile (including one retry when budget allows).
 
 Without a key, rule compilation fails and `SESSION_START` / `RULES_UPDATE`
 return `422 COMPILATION_FAILED`. The test suite stubs the LLM and does not need
@@ -66,6 +84,22 @@ Health check:
 curl -s localhost:8000/health
 # {"status":"ok"}
 ```
+
+## Live end-to-end
+
+Unit tests stub the LLM. To exercise the real compiler, start the service and
+replay Night 0 over HTTP:
+
+```bash
+.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000 --workers 1 &
+.venv/bin/python scripts/e2e_night0.py --base-url http://127.0.0.1:8000
+```
+
+The script sends the out-of-order wave with the highest `seq` first, checks
+`status`, `decision`, `reason_codes`, `matched_rules`, `actions`, and compares
+`balance_after`/`facts` when present. It prints per-request latency and exits
+non-zero on any mismatch. It also works against a container or a deployed URL
+(`BASE_URL=https://... python scripts/e2e_night0.py`).
 
 ## API
 
@@ -171,9 +205,29 @@ the file is absent.
 
 ## Docker
 
+The image installs dependencies with `uv`, runs as a non-root user, exposes
+`8000`, and includes a `/health` `HEALTHCHECK`. `.env` is **not** baked into the
+image; inject configuration at runtime.
+
 ```bash
 docker build -t night-watch .
-docker run -p 8000:8000 --env-file .env night-watch
+docker run --rm -p 8000:8000 --env-file .env night-watch
 ```
 
-The container starts exactly one Uvicorn worker.
+`PORT` overrides the listen port inside the container:
+
+```bash
+docker run --rm -p 8080:8080 -e PORT=8080 --env-file .env night-watch
+```
+
+Verify the container end-to-end:
+
+```bash
+.venv/bin/python scripts/e2e_night0.py --base-url http://127.0.0.1:8000
+```
+
+The command is always
+`uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000} --workers 1`: session
+state is in memory, so exactly one worker is required. On a container platform,
+set `LLM_API_KEY` (plus any optional variables from `.env.example`) as service
+environment variables and route traffic to the container port.

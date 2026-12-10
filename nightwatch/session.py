@@ -13,6 +13,25 @@ def canonical_hash(obj) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+class SessionStore:
+    """In-memory registry of sessions, one process-wide instance."""
+
+    def __init__(self) -> None:
+        self._sessions: dict[str, SessionState] = {}
+
+    def get(self, session_id: str) -> SessionState | None:
+        return self._sessions.get(session_id)
+
+    def add(self, state: SessionState) -> None:
+        self._sessions[state.session_id] = state
+
+    def clear(self) -> None:
+        self._sessions.clear()
+
+    def __len__(self) -> int:
+        return len(self._sessions)
+
+
 class SessionState:
     """All mutable state for one simulated night (one ``session_id``)."""
 
@@ -90,7 +109,7 @@ class SessionState:
                         break
                     try:
                         await asyncio.wait_for(self.condition.wait(), remaining)
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         pass
 
                 if seq in self.cache:

@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from datetime import datetime
 
+from .errors import ApiError
+
 # ---------------------------------------------------------------------------
 # Domain constants
 # ---------------------------------------------------------------------------
@@ -52,15 +54,6 @@ REASONS = {
 }
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-
-
-class ApiError(Exception):
-    """An error that maps directly to an HTTP status + ``{"error": code}`` body."""
-
-    def __init__(self, code: str, status: int = 400) -> None:
-        self.code = code
-        self.status = status
-        super().__init__(code)
 
 
 # ---------------------------------------------------------------------------
@@ -148,9 +141,8 @@ def _list(obj: dict, key: str) -> list:
 
 
 def _optional_memo(obj: dict) -> None:
-    if "memo" in obj and obj["memo"] is not None:
-        if not isinstance(obj["memo"], str):
-            raise ApiError("INVALID_FIELD")
+    if "memo" in obj and obj["memo"] is not None and not isinstance(obj["memo"], str):
+        raise ApiError("INVALID_FIELD")
 
 
 # ---------------------------------------------------------------------------

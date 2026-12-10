@@ -20,8 +20,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-import compiler  # noqa: E402
-import main  # noqa: E402
+from nightwatch import compiler
+from nightwatch.main import app
 
 NIGHT0_PATH = pathlib.Path(
     os.environ.get("NIGHT0_PATH", ROOT / "problem_set" / "Night_Watch_Night_0.json")
@@ -77,13 +77,13 @@ async def fake_llm(text: str) -> dict:
 def _stub_llm(monkeypatch):
     monkeypatch.setattr(compiler, "_llm_compile_one", fake_llm)
     compiler._CACHE.clear()
-    main.sessions.clear()
+    app.state.sessions.clear()
     STUB.clear()
     yield
 
 
 def make_client() -> AsyncClient:
-    return AsyncClient(transport=ASGITransport(app=main.app), base_url="http://test")
+    return AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
 
 
 # ---------------------------------------------------------------------------

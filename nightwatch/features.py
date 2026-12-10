@@ -10,7 +10,7 @@ from __future__ import annotations
 from datetime import timedelta
 from zoneinfo import ZoneInfo
 
-from models import MONEY_OUT_TYPES, parse_date
+from .models import MONEY_OUT_TYPES, parse_date
 
 DHAKA = ZoneInfo("Asia/Dhaka")
 
@@ -125,7 +125,7 @@ def _same(a, b) -> bool:
 class Ctx:
     """Everything needed to compute facts for one event."""
 
-    __slots__ = ("state", "event", "ts", "type")
+    __slots__ = ("event", "state", "ts", "type")
 
     def __init__(self, state, event: dict, ts) -> None:
         self.state = state

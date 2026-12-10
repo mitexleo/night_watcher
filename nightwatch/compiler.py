@@ -11,12 +11,16 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
+import logging
 import re
+import time
 
 import httpx
 
-from models import DECISIONS, REASONS
+from .models import DECISIONS, REASONS
+from .settings import Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 VALID_OPERATORS = {
     "eq",
@@ -165,32 +169,91 @@ Outcome words: "approve", "hold", "decline"; reasons "account takeover", "mule a
 # ---------------------------------------------------------------------------
 
 
-async def _llm_compile_one(text: str) -> dict:
-    api_key = (os.environ.get("LLM_API_KEY") or "").strip()
-    if not api_key:
-        raise CompilationError("LLM_API_KEY is not set")
-    base = (os.environ.get("LLM_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/")
-    model = os.environ.get("LLM_MODEL") or "meta/muse-ember-1.1:free"
-
-    payload = {
-        "model": model,
-        "temperature": 0,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": "Rule text:\n" + text},
-        ],
-    }
-    headers = {
-        "Authorization": "Bearer " + api_key,
+def _headers(settings: Settings) -> dict[str, str]:
+    return {
+        "Authorization": "Bearer " + settings.llm_api_key.strip(),
         "Content-Type": "application/json",
         "HTTP-Referer": "https://github.com/mitexleo/night_watcher",
         "X-Title": "Night Watch",
     }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(4.5, connect=3.0)) as client:
-        response = await client.post(base + "/chat/completions", json=payload, headers=headers)
+
+
+async def _post_chat(settings: Settings, messages: list[dict], max_tokens: int) -> str:
+    payload = {
+        "model": settings.llm_model,
+        "temperature": 0,
+        "max_tokens": max_tokens,
+        "messages": messages,
+    }
+    if settings.llm_reasoning_effort:
+        # Muse Ember is reasoning-first and reasoning is mandatory on its free
+        # endpoint; "minimal" is the only setting that fits the 8s budget.
+        payload["reasoning"] = {"effort": settings.llm_reasoning_effort}
+    timeout = httpx.Timeout(settings.llm_timeout_s, connect=3.0)
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.post(
+            settings.llm_base_url.rstrip("/") + "/chat/completions",
+            json=payload,
+            headers=_headers(settings),
+        )
         response.raise_for_status()
         data = response.json()
-    return _extract_json(data["choices"][0]["message"]["content"])
+    return data["choices"][0]["message"]["content"]
+
+
+async def _compile_one_request(settings: Settings, text: str) -> dict:
+    content = await _post_chat(
+        settings,
+        [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": "Rule text:\n" + text},
+        ],
+        max_tokens=settings.llm_max_tokens,
+    )
+    return _extract_json(content)
+
+
+async def _llm_compile_one(text: str) -> dict:
+    settings = get_settings()
+    if not settings.llm_api_key.strip():
+        raise CompilationError("LLM_API_KEY is not set")
+
+    # One retry, but only if the first attempt left budget for it. The total
+    # compile time never exceeds llm_timeout_s.
+    deadline = time.monotonic() + settings.llm_timeout_s
+    last_error: Exception | None = None
+    for _ in range(2):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.5:
+            break
+        try:
+            return await asyncio.wait_for(
+                _compile_one_request(settings, text),
+                timeout=remaining,
+            )
+        except TimeoutError as exc:
+            last_error = exc
+            break
+        except (CompilationError, httpx.HTTPError, KeyError, ValueError) as exc:
+            last_error = exc
+
+    if isinstance(last_error, TimeoutError):
+        raise CompilationError("LLM request timed out") from last_error
+    raise CompilationError(f"LLM compile failed: {last_error}") from last_error
+
+
+async def prewarm() -> None:
+    """Best-effort warm-up so the first real ruleset is not a cold start."""
+    settings = get_settings()
+    if not settings.llm_api_key.strip():
+        return
+    try:
+        await asyncio.wait_for(
+            _post_chat(settings, [{"role": "user", "content": "ping"}], max_tokens=16),
+            timeout=45.0,
+        )
+    except Exception as exc:  # noqa: BLE001 - warm-up must never break startup
+        logger.debug("LLM prewarm failed: %s", exc)
 
 
 def _extract_json(content) -> dict:
@@ -257,9 +320,10 @@ def _validate_condition(node, depth: int = 1) -> None:
     elif operator in ("in", "not_in"):
         if not isinstance(value, list):
             raise CompilationError("in/not_in needs an array value")
-    elif operator == "contains_any":
-        if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-            raise CompilationError("contains_any needs an array of strings")
+    elif operator == "contains_any" and (
+        not isinstance(value, list) or not all(isinstance(item, str) for item in value)
+    ):
+        raise CompilationError("contains_any needs an array of strings")
 
 
 def _detect_outcome(text: str, parsed: dict):
