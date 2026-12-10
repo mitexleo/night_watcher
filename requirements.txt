@@ -1,0 +1,7 @@
+fastapi==0.166.0
+uvicorn[standard]==0.40.0
+httpx==0.29.0
+python-dotenv==1.2.1
+tzdata==2025.2
+pytest==9.2.0
+anyio==4.12.0
