@@ -6,6 +6,8 @@ import unicodedata
 
 from .features import BUILTIN_NAMES, DHAKA, FEATURE_NAMES, Ctx, fact_value, get_path
 
+_DECISION_RANK = {"APPROVE": 0, "HOLD": 1, "DECLINE": 2}
+
 
 def ack() -> dict:
     return {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
@@ -204,22 +206,26 @@ def process_money_out(state, event: dict, ts, seq: int):
 
     # Step 4: evaluate rules in (priority, id) order.
     matched: list[str] = []
-    reasons: list[str] = []
-    decision = None
+    outcomes: list[tuple[str, str]] = []
     freeze_matched = False
     for rule in state.rules:
         if not evaluate(rule["when"], ctx):
             continue
         then = rule.get("then", {})
         matched.append(rule["id"])
-        reasons.append(then.get("reason", "NONE"))
-        decision = then.get("decision")
-        if decision == "DECLINE" and then.get("freeze"):
+        outcomes.append((then.get("decision"), then.get("reason", "NONE")))
+        if then.get("decision") == "DECLINE" and then.get("freeze"):
             freeze_matched = True
         if rule.get("stop"):
             break
 
-    if decision is None:
+    if outcomes:
+        decision = outcomes[0][0]
+        for rule_decision, _reason in outcomes[1:]:
+            if _DECISION_RANK[rule_decision] > _DECISION_RANK[decision]:
+                decision = rule_decision
+        reasons = [reason for rule_decision, reason in outcomes if rule_decision == decision]
+    else:
         decision = state.default.get("decision", "APPROVE")
         reasons = [state.default.get("reason", "NONE")]
 

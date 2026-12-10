@@ -307,6 +307,12 @@ def test_duplicate_and_payload_mismatch():
             assert replay.status_code == 200
             assert replay.json() == first_body
 
+            changed_received_at = dict(event)
+            changed_received_at["received_at"] = "2026-12-10T23:00:05+06:00"
+            replay_with_delay = await client.post("/decide", json=changed_received_at)
+            assert replay_with_delay.status_code == 200
+            assert replay_with_delay.json() == first_body
+
             mismatched = dict(event)
             mismatched["amount"] = 999
             mismatch = await client.post("/decide", json=mismatched)
@@ -768,6 +774,91 @@ def test_timestamp_format_and_received_at_order_are_strict():
             valid = await client.post("/decide", json=base)
             assert valid.status_code == 200
             assert valid.json()["balance_after"] == 990
+
+    asyncio.run(run())
+
+
+# ---------------------------------------------------------------------------
+# Strictest matched decision and winning reasons
+# ---------------------------------------------------------------------------
+
+
+def test_strictest_matched_decision_wins_and_only_its_reasons_are_reported():
+    async def run():
+        async with make_client() as client:
+            specs = [
+                ("R-HOLD", 10, "Hold it as mule activity and keep checking the rest.", "HOLD", "MULE_ACTIVITY"),
+                ("R-CARD", 20, "Decline it as card testing and keep checking the rest.", "DECLINE", "CARD_TESTING"),
+                ("R-ATO", 30, "Decline it as an account takeover and keep checking the rest.", "DECLINE", "ACCOUNT_TAKEOVER"),
+            ]
+            rules = []
+            for rule_id, priority, text, decision, reason in specs:
+                STUB[text] = {
+                    "when": {"all": []},
+                    "decision": decision,
+                    "reason": reason,
+                    "freeze": False,
+                    "stop": False,
+                }
+                rules.append({"id": rule_id, "priority": priority, "enabled": True, "text": text})
+
+            await client.post(
+                "/decide",
+                json=start_event(
+                    "STRICT",
+                    [{"account_id": "A-1", "customer_id": "C-1", "balance": 100000}],
+                    rules=rules,
+                ),
+            )
+
+            body = (await client.post("/decide", json=transfer("STRICT", 2, "2026-12-10T23:00:00+06:00", 1000))).json()
+            assert body["decision"] == "DECLINE"
+            assert body["matched_rules"] == ["R-HOLD", "R-CARD", "R-ATO"]
+            assert body["reason_codes"] == ["CARD_TESTING", "ACCOUNT_TAKEOVER"]
+            assert body["balance_after"] == 100000
+            assert body["actions"] == []
+
+    asyncio.run(run())
+
+
+def test_stop_rule_still_truncates_evaluation():
+    async def run():
+        async with make_client() as client:
+            approve_text = "Approve it with no fraud reason and don't check any further rules."
+            decline_text = "Decline it as card testing and keep checking the rest."
+            STUB[approve_text] = {
+                "when": {"all": []},
+                "decision": "APPROVE",
+                "reason": "NONE",
+                "freeze": False,
+                "stop": True,
+            }
+            STUB[decline_text] = {
+                "when": {"all": []},
+                "decision": "DECLINE",
+                "reason": "CARD_TESTING",
+                "freeze": False,
+                "stop": False,
+            }
+            rules = [
+                {"id": "R-STOP", "priority": 10, "enabled": True, "text": approve_text},
+                {"id": "R-DECLINE", "priority": 20, "enabled": True, "text": decline_text},
+            ]
+
+            await client.post(
+                "/decide",
+                json=start_event(
+                    "STOP",
+                    [{"account_id": "A-1", "customer_id": "C-1", "balance": 100000}],
+                    rules=rules,
+                ),
+            )
+
+            body = (await client.post("/decide", json=transfer("STOP", 2, "2026-12-10T23:00:00+06:00", 1000))).json()
+            assert body["decision"] == "APPROVE"
+            assert body["matched_rules"] == ["R-STOP"]
+            assert body["reason_codes"] == ["NONE"]
+            assert body["balance_after"] == 99000
 
     asyncio.run(run())
 
